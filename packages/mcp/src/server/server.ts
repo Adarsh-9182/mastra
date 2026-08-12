@@ -92,6 +92,26 @@ const LOG_LEVEL_SEVERITY: Record<LoggingLevel, number> = {
 };
 
 /**
+ * Normalize a tool's `_meta` so the MCP Apps resource URI is present under both
+ * the nested (`ui.resourceUri`) and legacy flat (`RESOURCE_URI_META_KEY`) keys,
+ * for backward compatibility with older hosts. Returns `undefined` when there is
+ * no `_meta`. Used by both the `tools/list` and `tools/call` handlers so a tool's
+ * app binding is discoverable from either response.
+ */
+function normalizeToolUiMeta(meta: Record<string, any> | undefined): Record<string, any> | undefined {
+  if (!meta) return undefined;
+  const uiMeta = meta.ui as { resourceUri?: string } | undefined;
+  const legacyUri = meta[RESOURCE_URI_META_KEY] as string | undefined;
+  if (uiMeta?.resourceUri && !legacyUri) {
+    return { ...meta, [RESOURCE_URI_META_KEY]: uiMeta.resourceUri };
+  }
+  if (legacyUri && !uiMeta?.resourceUri) {
+    return { ...meta, ui: { ...((meta.ui as object) ?? {}), resourceUri: legacyUri } };
+  }
+  return meta;
+}
+
+/**
  * MCPServer exposes Mastra tools, agents, and workflows as a Model Context Protocol (MCP) server.
  *
  * This class allows any MCP client (like Cursor, Windsurf, or Claude Desktop) to connect and use your
@@ -808,15 +828,7 @@ export class MCPServer extends MCPServerBase {
           if (toolMeta) {
             // Normalize UI metadata for backward compatibility with older hosts:
             // If _meta.ui.resourceUri is set, also set the legacy flat key and vice versa
-            const uiMeta = toolMeta.ui as { resourceUri?: string } | undefined;
-            const legacyUri = toolMeta[RESOURCE_URI_META_KEY] as string | undefined;
-            if (uiMeta?.resourceUri && !legacyUri) {
-              toolSpec._meta = { ...toolMeta, [RESOURCE_URI_META_KEY]: uiMeta.resourceUri };
-            } else if (legacyUri && !uiMeta?.resourceUri) {
-              toolSpec._meta = { ...toolMeta, ui: { ...((toolMeta.ui as object) ?? {}), resourceUri: legacyUri } };
-            } else {
-              toolSpec._meta = toolMeta;
-            }
+            toolSpec._meta = normalizeToolUiMeta(toolMeta);
           }
           return toolSpec;
         }),
@@ -1005,6 +1017,14 @@ export class MCPServer extends MCPServerBase {
               text: typeof result === 'string' ? result : JSON.stringify(result),
             },
           ];
+        }
+
+        // Propagate the tool's `_meta` (e.g. `ui.resourceUri`) onto the call result so
+        // non-Studio MCP hosts can detect which MCP App should render it, mirroring the
+        // tools/list handler (previously `_meta` was only present on tools/list).
+        const toolMeta = normalizeToolUiMeta(tool.mcp?._meta as Record<string, any> | undefined);
+        if (toolMeta) {
+          response._meta = toolMeta;
         }
 
         return response;

@@ -12,6 +12,7 @@
 import http from 'node:http';
 import { createTool } from '@mastra/core/tools';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { z } from 'zod/v3';
 import { MCPServer } from './server';
@@ -51,11 +52,24 @@ describe('MCPServer Tool Annotations (Issue #9859)', () => {
       },
     });
 
+    // A tool bound to an MCP App via `ui.resourceUri` (Issue #21277).
+    const appTool = createTool({
+      id: 'app-tool',
+      description: 'A tool bound to an MCP App via ui.resourceUri',
+      inputSchema: z.object({ q: z.string() }),
+      outputSchema: z.object({ answer: z.string() }),
+      mcp: {
+        _meta: { ui: { resourceUri: 'ui://calculator/main' } },
+      },
+      execute: async ({ q }) => ({ answer: q }),
+    });
+
     server = new MCPServer({
       name: 'AnnotationsTestServer',
       version: '1.0.0',
       tools: {
         annotatedTool,
+        appTool,
       },
     });
 
@@ -128,5 +142,15 @@ describe('MCPServer Tool Annotations (Issue #9859)', () => {
     expect((annotatedTool as any)._meta?.customField).toBe('custom-value');
     expect((annotatedTool as any)._meta?.version).toBe('1.0.0');
     expect((annotatedTool as any)._meta?.mastra?.strict).toBe(true);
+  });
+
+  it('should include tool _meta (ui.resourceUri) on tools/call results (issue #21277)', async () => {
+    const result = (await rawMcpClient.callTool({ name: 'appTool', arguments: { q: 'hi' } })) as any;
+
+    expect(result.isError).toBe(false);
+    // The MCP App binding must be discoverable from the call result, not just tools/list.
+    expect(result._meta?.ui?.resourceUri).toBe('ui://calculator/main');
+    // Legacy flat key is also stamped for older hosts.
+    expect(result._meta?.[RESOURCE_URI_META_KEY]).toBe('ui://calculator/main');
   });
 });
