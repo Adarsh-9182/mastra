@@ -112,6 +112,38 @@ describe('RequestContext Type Tests', () => {
     });
   });
 
+  describe('Issue #21286: schema-typed context must accept undeclared (open-map) keys', () => {
+    type MyContext = {
+      name: string;
+      age: number;
+      isActive: boolean;
+    };
+
+    it('should accept undeclared keys and type them as unknown', () => {
+      const context = new RequestContext<MyContext>();
+
+      // Reserved/infra keys (e.g. mastra__threadId) are injected at runtime
+      // regardless of the schema, so they must be accepted at the type level.
+      const threadId = context.get('mastra__threadId');
+      expectTypeOf(threadId).toEqualTypeOf<unknown>();
+
+      // set/has/delete also accept undeclared keys, with any value.
+      context.set('mastra__threadId', 'thread-1');
+      context.set('arbitraryKey', { any: 'value' });
+      expectTypeOf(context.has('mastra__threadId')).toEqualTypeOf<boolean>();
+      expectTypeOf(context.delete('mastra__threadId')).toEqualTypeOf<boolean>();
+    });
+
+    it('should still infer exact types for declared keys (autocomplete preserved)', () => {
+      const context = new RequestContext<MyContext>();
+
+      expectTypeOf(context.get('age')).toEqualTypeOf<number>();
+      expectTypeOf(context.get('name')).toEqualTypeOf<string>();
+      // Declared key still rejects a wrong value type.
+      expectTypeOf<string>().not.toMatchTypeOf<Parameters<typeof context.set<'age'>>[1]>();
+    });
+  });
+
   describe('Untyped RequestContext should allow any key', () => {
     it('should return unknown for untyped context', () => {
       const context = new RequestContext();

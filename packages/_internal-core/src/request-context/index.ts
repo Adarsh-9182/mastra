@@ -190,6 +190,27 @@ function isPlainObjectOrArray(value: unknown): boolean {
 let _probeBudgetActive = false;
 let _probeBudgetRemaining = 0;
 
+/**
+ * Keys accepted by a {@link RequestContext}.
+ *
+ * With a schema (`Values` is a Record) the declared keys are offered for
+ * autocomplete, but any other string is still accepted — the runtime is an open
+ * `Map` and Mastra injects reserved infrastructure keys (`mastra__resourceId`,
+ * `mastra__threadId`, …) regardless of the schema. The `string & {}` member
+ * keeps literal autocomplete for the declared keys instead of collapsing the
+ * union to `string`. Without a schema, any string key is allowed.
+ */
+export type RequestContextKey<Values> = Values extends Record<string, any> ? keyof Values | (string & {}) : string;
+
+/**
+ * The value type stored under a given key of a {@link RequestContext}.
+ *
+ * Declared keys resolve to their schema type; undeclared keys resolve to
+ * `unknown`, matching the validate-and-pass-through runtime contract.
+ */
+export type RequestContextValue<Values, K> =
+  Values extends Record<string, any> ? (K extends keyof Values ? Values[K] : unknown) : unknown;
+
 export class RequestContext<Values extends Record<string, any> | unknown = unknown> {
   private registry = new Map<string, unknown>();
 
@@ -208,36 +229,31 @@ export class RequestContext<Values extends Record<string, any> | unknown = unkno
   /**
    * set a value with strict typing if `Values` is a Record and the key exists in it.
    */
-  public set<K extends (Values extends Record<string, any> ? keyof Values : string)>(
-    key: K,
-    value: Values extends Record<string, any> ? (K extends keyof Values ? Values[K] : never) : unknown,
-  ): void {
+  public set<K extends RequestContextKey<Values>>(key: K, value: RequestContextValue<Values, K>): void {
     // The type assertion `key as string` is safe because K always extends string ultimately.
     this.registry.set(key as string, value);
   }
 
   /**
-   * Get a value with its type
+   * Get a value with its type. Declared schema keys return their declared type;
+   * undeclared keys (e.g. reserved Mastra infra keys) return `unknown`.
    */
-  public get<
-    K extends (Values extends Record<string, any> ? keyof Values : string),
-    R = Values extends Record<string, any> ? (K extends keyof Values ? Values[K] : never) : unknown,
-  >(key: K): R {
-    return this.registry.get(key as string) as R;
+  public get<K extends RequestContextKey<Values>>(key: K): RequestContextValue<Values, K> {
+    return this.registry.get(key as string) as RequestContextValue<Values, K>;
   }
 
   /**
    * Check if a key exists in the container
    */
-  public has<K extends (Values extends Record<string, any> ? keyof Values : string)>(key: K): boolean {
-    return this.registry.has(key);
+  public has<K extends RequestContextKey<Values>>(key: K): boolean {
+    return this.registry.has(key as string);
   }
 
   /**
    * Delete a value by key
    */
-  public delete<K extends (Values extends Record<string, any> ? keyof Values : string)>(key: K): boolean {
-    return this.registry.delete(key);
+  public delete<K extends RequestContextKey<Values>>(key: K): boolean {
+    return this.registry.delete(key as string);
   }
 
   /**
