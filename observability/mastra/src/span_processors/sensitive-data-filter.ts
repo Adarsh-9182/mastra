@@ -1,6 +1,20 @@
 import type { SpanOutputProcessor, AnySpan } from '@mastra/core/observability';
 
-export type RedactionStyle = 'full' | 'partial';
+export type RedactionStyle = 'full' | 'partial' | 'tokenized';
+
+/**
+ * Scope over which tokenized redaction keeps a value → token mapping stable.
+ * - "span": tokens are consistent within a single span (a fresh mapping per span).
+ * - "trace": tokens are consistent across every span that shares a traceId.
+ */
+export type TokenScope = 'span' | 'trace';
+
+/**
+ * Derives the human-readable label used in tokenized redaction.
+ * Receives the original (non-normalized) key so callers can produce
+ * labels such as "EMAIL" or "USER".
+ */
+export type TokenLabeler = (key: string) => string;
 
 /**
  * Options for configuring the SensitiveDataFilter.
@@ -25,10 +39,52 @@ export interface SensitiveDataFilterOptions {
    * Style of redaction to use:
    * - "full": always replace with redactionToken.
    * - "partial": show 3 characters from the start and end, redact the middle.
+   * - "tokenized": replace each unique value with a stable, indexed token such as
+   *   `[EMAIL_1]`, `[EMAIL_2]`. Identical raw values map to the same token, so the
+   *   relationships between redacted values are preserved for downstream analysis
+   *   and evaluation datasets, while the raw value is fully removed.
    *
    * Default: "full"
    */
   redactionStyle?: RedactionStyle;
+
+  /**
+   * Scope over which tokenized redaction keeps its value → token mapping stable.
+   * Only used when `redactionStyle` is "tokenized".
+   * - "span": a fresh mapping is used for each span (default).
+   * - "trace": the mapping is shared across every span that shares a traceId, so
+   *   the same value produces the same token across the whole trace.
+   *
+   * Default: "span"
+   */
+  tokenScope?: TokenScope;
+
+  /**
+   * Derives the label used in tokenized redaction from the matched key.
+   * Only used when `redactionStyle` is "tokenized".
+   *
+   * Default: the key normalized to uppercase alphanumerics
+   * (e.g. `apiKey` → `APIKEY`, `email` → `EMAIL`).
+   */
+  tokenLabel?: TokenLabeler;
+
+  /**
+   * Maximum number of per-trace token mappings retained in memory when
+   * `tokenScope` is "trace". The oldest mapping is evicted once the limit is
+   * exceeded, guarding against unbounded growth for long-lived processors.
+   *
+   * Default: 1000
+   */
+  maxTrackedTraces?: number;
+}
+
+/**
+ * Holds the value → token mapping (and per-label counters) for a single
+ * tokenization scope.
+ */
+interface TokenRegistry {
+  valueToToken: Map<string, string>;
+  counters: Map<string, number>;
 }
 
 /**
@@ -37,8 +93,10 @@ export interface SensitiveDataFilterOptions {
  * An SpanOutputProcessor that redacts sensitive information from span fields.
  *
  * - Sensitive keys are matched case-insensitively, normalized to remove separators.
- * - Sensitive values are redacted using either full or partial redaction.
+ * - Sensitive values are redacted using full, partial, or tokenized redaction.
  * - Partial redaction always keeps 3 chars at the start and end.
+ * - Tokenized redaction replaces each unique value with a stable, indexed token
+ *   (e.g. `[EMAIL_1]`), preserving relationships between values while removing the raw data.
  * - JSON strings containing sensitive fields are parsed and redacted.
  * - If filtering a field fails, the field is replaced with:
  *   `{ error: { processor: "sensitive-data-filter" } }`
@@ -48,6 +106,14 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
   private sensitiveFields: string[];
   private redactionToken: string;
   private redactionStyle: RedactionStyle;
+  private tokenScope: TokenScope;
+  private tokenLabel: TokenLabeler;
+  private maxTrackedTraces: number;
+
+  /** Per-trace token registries, used when tokenScope === "trace". */
+  private traceRegistries = new Map<string, TokenRegistry>();
+  /** The registry in use for the span currently being processed. */
+  private activeRegistry: TokenRegistry | null = null;
 
   constructor(options: SensitiveDataFilterOptions = {}) {
     this.sensitiveFields = (
@@ -72,6 +138,9 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
 
     this.redactionToken = options.redactionToken ?? '[REDACTED]';
     this.redactionStyle = options.redactionStyle ?? 'full';
+    this.tokenScope = options.tokenScope ?? 'span';
+    this.tokenLabel = options.tokenLabel ?? (key => this.defaultTokenLabel(key));
+    this.maxTrackedTraces = options.maxTrackedTraces ?? 1000;
   }
 
   /**
@@ -82,11 +151,23 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
    * @returns A new span with sensitive values redacted
    */
   process(span: AnySpan): AnySpan {
-    span.attributes = this.tryFilter(span.attributes);
-    span.metadata = this.tryFilter(span.metadata);
-    span.input = this.tryFilter(span.input);
-    span.output = this.tryFilter(span.output);
-    span.errorInfo = this.tryFilter(span.errorInfo);
+    // Establish the token registry for tokenized redaction so that the same
+    // value maps to the same token across all fields of this span (and, when
+    // scoped to "trace", across every span in the trace).
+    if (this.redactionStyle === 'tokenized') {
+      this.activeRegistry = this.getRegistry(span);
+    }
+
+    try {
+      span.attributes = this.tryFilter(span.attributes);
+      span.metadata = this.tryFilter(span.metadata);
+      span.input = this.tryFilter(span.input);
+      span.output = this.tryFilter(span.output);
+      span.errorInfo = this.tryFilter(span.errorInfo);
+    } finally {
+      this.activeRegistry = null;
+    }
+
     return span;
   }
 
@@ -131,7 +212,7 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
         if (obj[key] && typeof obj[key] === 'object') {
           filtered[key] = this.deepFilter(obj[key], seen);
         } else {
-          filtered[key] = this.redactValue(obj[key]);
+          filtered[key] = this.redactValue(obj[key], key);
         }
       } else {
         filtered[key] = this.deepFilter(obj[key], seen);
@@ -200,10 +281,18 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
    * Redact a sensitive value.
    * - Full style: replaces with a fixed token.
    * - Partial style: shows 3 chars at start and end, hides the middle.
+   * - Tokenized style: replaces with a stable, indexed token (e.g. `[EMAIL_1]`).
    *
    * Non-string values are converted to strings before partial redaction.
+   *
+   * @param value - The sensitive value to redact.
+   * @param key - The original key the value was found under (used to derive tokenized labels).
    */
-  private redactValue(value: any): string {
+  private redactValue(value: any, key = ''): string {
+    if (this.redactionStyle === 'tokenized') {
+      return this.tokenizeValue(value, key);
+    }
+
     if (this.redactionStyle === 'full') {
       return this.redactionToken;
     }
@@ -216,7 +305,108 @@ export class SensitiveDataFilter implements SpanOutputProcessor {
     return str.slice(0, 3) + '…' + str.slice(len - 3);
   }
 
+  /**
+   * Map a sensitive value to a stable, indexed token.
+   *
+   * The same raw value always maps to the same token within the active scope,
+   * so relationships between redacted values are preserved. Distinct values
+   * receive distinct tokens, and the raw value is never emitted.
+   */
+  private tokenizeValue(value: any, key: string): string {
+    // Fall back to a fresh registry if none is active (defensive; process()
+    // always sets one for tokenized style).
+    const registry = this.activeRegistry ?? { valueToToken: new Map(), counters: new Map() };
+
+    // Key the mapping by type + value so that, e.g., the number 1 and the
+    // string "1" are treated as distinct secrets.
+    const valueKey = `${typeof value}:${String(value)}`;
+
+    const existing = registry.valueToToken.get(valueKey);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const label = this.sanitizeLabel(this.tokenLabel(key));
+    const nextIndex = (registry.counters.get(label) ?? 0) + 1;
+    registry.counters.set(label, nextIndex);
+
+    const token = `[${label}_${nextIndex}]`;
+    registry.valueToToken.set(valueKey, token);
+    return token;
+  }
+
+  /**
+   * Resolve the token registry to use for a span, based on the configured scope.
+   * - "trace": reuse (or create) a registry keyed by the span's traceId so tokens
+   *   stay stable across the whole trace.
+   * - "span" (or missing traceId): a fresh registry unique to this span.
+   */
+  private getRegistry(span: AnySpan): TokenRegistry {
+    if (this.tokenScope === 'trace') {
+      const traceId = (span as any)?.traceId ?? (span as any)?.trace?.traceId;
+      if (traceId) {
+        let registry = this.traceRegistries.get(traceId);
+        if (!registry) {
+          registry = { valueToToken: new Map(), counters: new Map() };
+          this.traceRegistries.set(traceId, registry);
+          this.evictOldestTraces();
+        }
+        return registry;
+      }
+    }
+    return { valueToToken: new Map(), counters: new Map() };
+  }
+
+  /**
+   * Evict the oldest per-trace registries once the tracked limit is exceeded.
+   * Map preserves insertion order, so the first key is the oldest.
+   */
+  private evictOldestTraces(): void {
+    while (this.traceRegistries.size > this.maxTrackedTraces) {
+      const oldest = this.traceRegistries.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.traceRegistries.delete(oldest);
+    }
+  }
+
+  /**
+   * Default token label: the key normalized to uppercase alphanumerics.
+   * e.g. `apiKey` → `APIKEY`, `email` → `EMAIL`. Falls back to `VALUE`
+   * when the key has no alphanumeric characters.
+   */
+  private defaultTokenLabel(key: string): string {
+    const normalized = this.normalizeKey(key).toUpperCase();
+    return normalized || 'VALUE';
+  }
+
+  /**
+   * Ensure a label only contains characters that are safe inside a token.
+   */
+  private sanitizeLabel(label: string): string {
+    const cleaned = String(label)
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return cleaned || 'VALUE';
+  }
+
+  /**
+   * Clear the token mapping for a trace (or all traces when no id is given).
+   * Useful for consumers that know a trace has completed and want to release
+   * its tokenization state when using `tokenScope: "trace"`.
+   */
+  clearTraceRegistry(traceId?: string): void {
+    if (traceId === undefined) {
+      this.traceRegistries.clear();
+    } else {
+      this.traceRegistries.delete(traceId);
+    }
+  }
+
   async shutdown(): Promise<void> {
-    // No cleanup needed
+    this.traceRegistries.clear();
+    this.activeRegistry = null;
   }
 }

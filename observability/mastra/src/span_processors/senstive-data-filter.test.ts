@@ -446,6 +446,140 @@ describe('Tracing', () => {
       });
     });
 
+    describe('Tokenized redaction', () => {
+      const makeSpan = (attributes: Record<string, any>, traceId = 'trace-123') =>
+        ({
+          id: `span-${traceId}`,
+          name: 'test-span',
+          type: SpanType.AGENT_RUN,
+          startTime: new Date(),
+          traceId,
+          trace: { traceId } as any,
+          attributes,
+          observabilityInstance: {} as any,
+          end: () => {},
+          error: () => {},
+          update: () => {},
+          createChildSpan: () => ({}) as any,
+        }) as any;
+
+      it('should replace values with stable indexed tokens derived from the key', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized' });
+
+        const filtered = processor.process(
+          makeSpan({
+            apiKey: 'sk-abc',
+            password: 'hunter2',
+            visible: 'keep-me',
+          }),
+        );
+        const attributes = filtered!.attributes as any;
+
+        expect(attributes['apiKey']).toBe('[APIKEY_1]');
+        expect(attributes['password']).toBe('[PASSWORD_1]');
+        expect(attributes['visible']).toBe('keep-me');
+      });
+
+      it('should map identical values to the same token and distinct values to distinct tokens', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized' });
+
+        const filtered = processor.process(
+          makeSpan({
+            token: 'same-secret',
+            auth: { token: 'same-secret' }, // identical value → same token
+            secret: 'different-secret', // distinct value → distinct token
+          }),
+        );
+        const attributes = filtered!.attributes as any;
+
+        // Identical raw values collapse to the same token, preserving the relationship.
+        expect(attributes['token']).toBe('[TOKEN_1]');
+        expect(attributes['auth']['token']).toBe('[TOKEN_1]');
+
+        // A different secret gets its own token.
+        expect(attributes['secret']).toBe('[SECRET_1]');
+        expect(attributes['secret']).not.toBe(attributes['token']);
+
+        // Raw values are fully removed.
+        expect(JSON.stringify(attributes)).not.toContain('same-secret');
+        expect(JSON.stringify(attributes)).not.toContain('different-secret');
+      });
+
+      it('should increment the index per label for each unique value', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized' });
+
+        const filtered = processor.process(
+          makeSpan({
+            results: [{ secret: 'one' }, { secret: 'two' }, { secret: 'one' }],
+          }),
+        );
+        const results = (filtered!.attributes as any)['results'];
+
+        expect(results[0]['secret']).toBe('[SECRET_1]');
+        expect(results[1]['secret']).toBe('[SECRET_2]');
+        expect(results[2]['secret']).toBe('[SECRET_1]'); // repeated value reuses first token
+      });
+
+      it('should default to per-span scope (mappings reset between spans)', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized' });
+
+        const first = processor.process(makeSpan({ secret: 'value-a' }, 'trace-a'));
+        const second = processor.process(makeSpan({ secret: 'value-b' }, 'trace-b'));
+
+        // Each span starts its own counter.
+        expect((first!.attributes as any)['secret']).toBe('[SECRET_1]');
+        expect((second!.attributes as any)['secret']).toBe('[SECRET_1]');
+      });
+
+      it('should keep tokens stable across spans of the same trace when scope is "trace"', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized', tokenScope: 'trace' });
+
+        const first = processor.process(makeSpan({ secret: 'shared' }, 'trace-xyz'));
+        const second = processor.process(makeSpan({ secret: 'shared', password: 'other' }, 'trace-xyz'));
+
+        // Same value → same token across spans in the trace.
+        expect((first!.attributes as any)['secret']).toBe('[SECRET_1]');
+        expect((second!.attributes as any)['secret']).toBe('[SECRET_1]');
+
+        // A new value in the second span continues the trace-scoped counters.
+        expect((second!.attributes as any)['password']).toBe('[PASSWORD_1]');
+      });
+
+      it('should support a custom token label function', () => {
+        const processor = new SensitiveDataFilter({
+          redactionStyle: 'tokenized',
+          sensitiveFields: ['email', 'userId'],
+          tokenLabel: key => (key.toLowerCase().includes('email') ? 'EMAIL' : 'USER'),
+        });
+
+        const filtered = processor.process(
+          makeSpan({
+            email: 'a@b.com',
+            userId: 'u-1',
+          }),
+        );
+        const attributes = filtered!.attributes as any;
+
+        expect(attributes['email']).toBe('[EMAIL_1]');
+        expect(attributes['userId']).toBe('[USER_1]');
+      });
+
+      it('should distinguish values by type', () => {
+        const processor = new SensitiveDataFilter({ redactionStyle: 'tokenized' });
+
+        const filtered = processor.process(
+          makeSpan({
+            results: [{ secret: 1 }, { secret: '1' }],
+          }),
+        );
+        const results = (filtered!.attributes as any)['results'];
+
+        // number 1 and string "1" are treated as distinct secrets.
+        expect(results[0]['secret']).toBe('[SECRET_1]');
+        expect(results[1]['secret']).toBe('[SECRET_2]');
+      });
+    });
+
     describe('as part of the default config', () => {
       it('should automatically filter sensitive data in default tracing', () => {
         const tracing = new DefaultObservabilityInstance({
