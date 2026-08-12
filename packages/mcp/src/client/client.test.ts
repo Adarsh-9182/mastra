@@ -15,7 +15,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { z } from 'zod';
 
-import { InternalMastraMCPClient } from './client.js';
+import { InternalMastraMCPClient, MCP_CALL_TOOL_CONTENT, MCP_CALL_TOOL_META } from './client.js';
 
 describe('InternalMastraMCPClient - server instructions', () => {
   afterEach(() => {
@@ -924,6 +924,79 @@ describe('MastraMCPClient - outputSchema with structuredContent', () => {
       type: 'text',
       value: 'Found 1 calendar event(s)',
     });
+  });
+
+  it('should expose the CallToolResult _meta on the structured result for UI hosts (issue #21278)', async () => {
+    const sdkClient = (client as any).client as Client;
+
+    vi.spyOn(sdkClient, 'listTools').mockResolvedValue({
+      tools: [
+        {
+          name: 'vendor_search',
+          description: 'Search vendors',
+          inputSchema: { type: 'object' as const, properties: { q: { type: 'string' } } },
+          outputSchema: {
+            type: 'object' as const,
+            properties: { vendors: { type: 'array', items: { type: 'object' } } },
+          },
+        },
+      ],
+    });
+
+    const fullResult = { vendors: [{ id: 1, name: 'Acme' }] };
+    const meta = { 'ui.resourceUri': 'ui://app/vendors', extra: { k: 1 } };
+
+    vi.spyOn(sdkClient, 'callTool').mockResolvedValue({
+      structuredContent: fullResult,
+      content: [{ type: 'text', text: 'Found 1 vendor' }],
+      _meta: meta,
+      isError: false,
+    });
+
+    const tools = await client.tools();
+    const tool = tools['vendor_search'];
+    const result = await tool.execute?.({ q: 'acme' });
+
+    // The structured object is returned unchanged for enumerable inspection...
+    expect(result).toEqual(fullResult);
+    // ...but _meta is now reachable via the well-known symbol (non-enumerable,
+    // so it never leaks into JSON/serialization or the model path).
+    expect((result as any)[MCP_CALL_TOOL_META]).toEqual(meta);
+    expect(Object.keys(result as object)).not.toContain('_meta');
+    // Content stays attached for the model path.
+    expect((result as any)[MCP_CALL_TOOL_CONTENT]).toEqual([{ type: 'text', text: 'Found 1 vendor' }]);
+    // Model output is unaffected by the _meta passthrough.
+    expect(tool.toModelOutput?.(result)).toEqual({ type: 'text', value: 'Found 1 vendor' });
+  });
+
+  it('should not attach a _meta symbol when the server returns no _meta', async () => {
+    const sdkClient = (client as any).client as Client;
+
+    vi.spyOn(sdkClient, 'listTools').mockResolvedValue({
+      tools: [
+        {
+          name: 'no_meta_tool',
+          description: 'Returns structured output without _meta',
+          inputSchema: { type: 'object' as const, properties: { q: { type: 'string' } } },
+          outputSchema: { type: 'object' as const, properties: { ok: { type: 'boolean' } } },
+        },
+      ],
+    });
+
+    const fullResult = { ok: true };
+
+    vi.spyOn(sdkClient, 'callTool').mockResolvedValue({
+      structuredContent: fullResult,
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    });
+
+    const tools = await client.tools();
+    const tool = tools['no_meta_tool'];
+    const result = await tool.execute?.({ q: 'x' });
+
+    expect(result).toEqual(fullResult);
+    expect((result as any)[MCP_CALL_TOOL_META]).toBeUndefined();
   });
 
   it('should fall back to json toModelOutput when content has no text blocks', async () => {

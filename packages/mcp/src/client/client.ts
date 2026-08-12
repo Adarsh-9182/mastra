@@ -141,6 +141,18 @@ function extractModelTextFromToolContent(content: unknown): string | undefined {
  */
 export const MCP_CALL_TOOL_CONTENT = Symbol.for('mastra.mcp.callToolContent');
 
+/**
+ * Non-enumerable carrier for the MCP `CallToolResult._meta` envelope (e.g.
+ * `ui.resourceUri`, used by UI hosts to detect which MCP App should render a
+ * tool result). It is attached alongside {@link MCP_CALL_TOOL_CONTENT} on the
+ * returned `structuredContent` object so the value stays invisible to the model
+ * path (non-enumerable, so it never leaks into serialization) while remaining
+ * reachable by consumers that read this well-known global symbol. Without it,
+ * `execute()` returns the bare `structuredContent` and `_meta` is lost whenever
+ * a tool returns structured output.
+ */
+export const MCP_CALL_TOOL_META = Symbol.for('mastra.mcp.callToolMeta');
+
 type ScalarMcpContentReservation = {
   output?: unknown;
   content?: unknown;
@@ -167,6 +179,7 @@ function removeScalarMcpContentReservation(
 function attachMcpCallToolContent(
   structuredContent: unknown,
   content: unknown,
+  meta: unknown,
   scalarMcpContentQueue: ScalarMcpContentReservation[],
   reservation: ScalarMcpContentReservation | undefined,
 ): unknown {
@@ -177,6 +190,15 @@ function attachMcpCallToolContent(
       enumerable: false,
       configurable: true,
     });
+    // Preserve the CallToolResult `_meta` envelope (e.g. `ui.resourceUri`) so UI
+    // hosts can still detect MCP Apps; non-enumerable so the model path is unaffected.
+    if (meta !== undefined) {
+      Object.defineProperty(structuredContent, MCP_CALL_TOOL_META, {
+        value: meta,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     return structuredContent;
   }
 
@@ -1495,6 +1517,7 @@ export class InternalMastraMCPClient extends MastraBase {
                   return attachMcpCallToolContent(
                     res.structuredContent,
                     res.content,
+                    res._meta,
                     scalarMcpContentQueue,
                     scalarMcpContentReservation,
                   );
