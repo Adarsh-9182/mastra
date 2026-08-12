@@ -63,6 +63,12 @@ export interface OtelUsageMetrics {
   [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]?: number;
   [ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS]?: number;
   [ATTR_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS]?: number;
+  // TTL-dimensioned cache-creation tokens. Not part of the standard OTel GenAI
+  // semconv, so emitted as extensions of the base cache_creation attribute.
+  // Anthropic bills 5m writes at ~1.25x input and 1h writes at ~2x input, so
+  // splitting them lets consumers apply the correct per-TTL rate.
+  'gen_ai.usage.cache_creation.input_tokens.ephemeral_5m'?: number;
+  'gen_ai.usage.cache_creation.input_tokens.ephemeral_1h'?: number;
   'gen_ai.usage.reasoning_tokens'?: number;
   'gen_ai.usage.audio_input_tokens'?: number;
   'gen_ai.usage.audio_output_tokens'?: number;
@@ -97,6 +103,15 @@ export function formatUsageMetrics(usage?: UsageStats): OtelUsageMetrics {
   // Cache creation input tokens (subset of input_tokens)
   if (usage.inputDetails?.cacheWrite !== undefined) {
     metrics[ATTR_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS] = usage.inputDetails.cacheWrite;
+  }
+
+  // TTL breakdown of cache-creation tokens (subset of cache_creation_input_tokens).
+  // Emitted so consumers can apply Anthropic's per-TTL billing rates (5m ~1.25x, 1h ~2x).
+  if (usage.inputDetails?.cacheWrite5m !== undefined) {
+    metrics['gen_ai.usage.cache_creation.input_tokens.ephemeral_5m'] = usage.inputDetails.cacheWrite5m;
+  }
+  if (usage.inputDetails?.cacheWrite1h !== undefined) {
+    metrics['gen_ai.usage.cache_creation.input_tokens.ephemeral_1h'] = usage.inputDetails.cacheWrite1h;
   }
 
   // Audio tokens from inputDetails/outputDetails

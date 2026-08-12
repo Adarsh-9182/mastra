@@ -133,6 +133,28 @@ describe('formatUsageMetrics', () => {
     expect(result['gen_ai.usage.cache_creation.input_tokens']).toBe(500);
   });
 
+  it('should emit the TTL breakdown of cache-creation tokens when present', () => {
+    const usage: UsageStats = {
+      inputTokens: 1000,
+      outputTokens: 200,
+      inputDetails: { cacheWrite: 20923, cacheWrite5m: 100, cacheWrite1h: 20823 },
+    };
+    const result = formatUsageMetrics(usage) as Record<string, unknown>;
+    // Aggregate remains for backward compatibility.
+    expect(result['gen_ai.usage.cache_creation.input_tokens']).toBe(20923);
+    // TTL-specific attributes let consumers apply Anthropic's per-TTL rates.
+    expect(result['gen_ai.usage.cache_creation.input_tokens.ephemeral_5m']).toBe(100);
+    expect(result['gen_ai.usage.cache_creation.input_tokens.ephemeral_1h']).toBe(20823);
+  });
+
+  it('should not emit TTL breakdown attributes when the split is absent', () => {
+    const usage: UsageStats = { inputTokens: 1000, outputTokens: 200, inputDetails: { cacheWrite: 500 } };
+    const result = formatUsageMetrics(usage) as Record<string, unknown>;
+    expect(result['gen_ai.usage.cache_creation.input_tokens']).toBe(500);
+    expect(result['gen_ai.usage.cache_creation.input_tokens.ephemeral_5m']).toBeUndefined();
+    expect(result['gen_ai.usage.cache_creation.input_tokens.ephemeral_1h']).toBeUndefined();
+  });
+
   it('should extract reasoning from outputDetails', () => {
     const usage: UsageStats = { inputTokens: 100, outputTokens: 500, outputDetails: { reasoning: 400 } };
     const result = formatUsageMetrics(usage);

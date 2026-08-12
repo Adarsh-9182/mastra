@@ -193,8 +193,22 @@ export interface InputTokenDetails {
   text?: number;
   /** Tokens served from cache (cache hit/read) */
   cacheRead?: number;
-  /** Tokens written to cache (cache creation - Anthropic only) */
+  /**
+   * Tokens written to cache (cache creation - Anthropic only).
+   * When a TTL breakdown is available this is the sum of `cacheWrite5m` and
+   * `cacheWrite1h`; consumers that don't need TTL detail can keep reading this field.
+   */
   cacheWrite?: number;
+  /**
+   * Cache-write tokens created with a 5-minute TTL (Anthropic `ephemeral_5m_input_tokens`).
+   * Billed at ~1.25x the base input rate. Subset of `cacheWrite`.
+   */
+  cacheWrite5m?: number;
+  /**
+   * Cache-write tokens created with a 1-hour TTL (Anthropic `ephemeral_1h_input_tokens`).
+   * Billed at ~2x the base input rate. Subset of `cacheWrite`.
+   */
+  cacheWrite1h?: number;
   /** Audio input tokens */
   audio?: number;
   /** Image input tokens (includes PDF pages) */

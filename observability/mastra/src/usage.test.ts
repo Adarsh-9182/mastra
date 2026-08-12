@@ -234,6 +234,124 @@ describe('extractUsageMetrics', () => {
       expect(result.inputDetails?.cacheRead).toBe(94);
       expect(result.inputDetails?.cacheWrite).toBe(6);
     });
+
+    it('should split Anthropic cache-write tokens by TTL (raw cache_creation shape)', () => {
+      const usage: LanguageModelUsage = {
+        inputTokens: 100,
+        outputTokens: 50,
+      };
+
+      const providerMetadata: ProviderMetadata = {
+        anthropic: {
+          cacheCreationInputTokens: 20923,
+          usage: {
+            cache_creation: {
+              ephemeral_5m_input_tokens: 100,
+              ephemeral_1h_input_tokens: 20823,
+            },
+          },
+        } as any,
+      };
+
+      const result = extractUsageMetrics(usage, providerMetadata);
+
+      // cacheWrite remains the aggregate sum (backward compatible)...
+      expect(result.inputDetails?.cacheWrite).toBe(20923);
+      // ...and the TTL breakdown is now available and reconciles with the total.
+      expect(result.inputDetails?.cacheWrite5m).toBe(100);
+      expect(result.inputDetails?.cacheWrite1h).toBe(20823);
+      expect((result.inputDetails?.cacheWrite5m ?? 0) + (result.inputDetails?.cacheWrite1h ?? 0)).toBe(
+        result.inputDetails?.cacheWrite,
+      );
+    });
+
+    it('should split Anthropic cache-write tokens by TTL (camelCase cacheCreation shape)', () => {
+      const usage: LanguageModelUsage = { inputTokens: 100, outputTokens: 50 };
+
+      const providerMetadata: ProviderMetadata = {
+        anthropic: {
+          cacheCreationInputTokens: 300,
+          cacheCreation: {
+            ephemeral5mInputTokens: 120,
+            ephemeral1hInputTokens: 180,
+          },
+        } as any,
+      };
+
+      const result = extractUsageMetrics(usage, providerMetadata);
+
+      expect(result.inputDetails?.cacheWrite).toBe(300);
+      expect(result.inputDetails?.cacheWrite5m).toBe(120);
+      expect(result.inputDetails?.cacheWrite1h).toBe(180);
+    });
+
+    it('should derive cacheWrite from the TTL split when no aggregate is provided', () => {
+      const usage: LanguageModelUsage = { inputTokens: 100, outputTokens: 50 };
+
+      const providerMetadata: ProviderMetadata = {
+        anthropic: {
+          usage: {
+            cache_creation: {
+              ephemeral_5m_input_tokens: 10,
+              ephemeral_1h_input_tokens: 40,
+            },
+          },
+        } as any,
+      };
+
+      const result = extractUsageMetrics(usage, providerMetadata);
+
+      expect(result.inputDetails?.cacheWrite).toBe(50);
+      expect(result.inputDetails?.cacheWrite5m).toBe(10);
+      expect(result.inputDetails?.cacheWrite1h).toBe(40);
+      // Total input still accounts for the (summed) cache-write tokens.
+      expect(result.inputTokens).toBe(150); // 100 base + 50 cacheWrite
+    });
+
+    it('should omit the TTL breakdown when it does not reconcile with an aggregated total', () => {
+      // Multi-step run: Mastra-summed cacheWrite (across steps) wins, but the
+      // per-step providerMetadata split only reflects the last step, so it must
+      // not be attached (it would not sum to the total).
+      const usage: LanguageModelUsage = {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheCreationInputTokens: 5268,
+      };
+
+      const providerMetadata: ProviderMetadata = {
+        anthropic: {
+          cacheCreationInputTokens: 4005,
+          usage: {
+            cache_creation: {
+              ephemeral_5m_input_tokens: 5,
+              ephemeral_1h_input_tokens: 4000,
+            },
+          },
+        } as any,
+      };
+
+      const result = extractUsageMetrics(usage, providerMetadata);
+
+      expect(result.inputDetails?.cacheWrite).toBe(5268); // aggregated total preserved
+      expect(result.inputDetails?.cacheWrite5m).toBeUndefined();
+      expect(result.inputDetails?.cacheWrite1h).toBeUndefined();
+    });
+
+    it('should not report a TTL breakdown when the provider omits cache_creation', () => {
+      const usage: LanguageModelUsage = { inputTokens: 100, outputTokens: 50 };
+
+      const providerMetadata: ProviderMetadata = {
+        anthropic: {
+          cacheCreationInputTokens: 200,
+        },
+      };
+
+      const result = extractUsageMetrics(usage, providerMetadata);
+
+      expect(result.inputDetails?.cacheWrite).toBe(200);
+      expect(result.inputDetails?.cacheWrite5m).toBeUndefined();
+      expect(result.inputDetails?.cacheWrite1h).toBeUndefined();
+    });
   });
 
   describe('Google/Gemini cache and thought tokens', () => {

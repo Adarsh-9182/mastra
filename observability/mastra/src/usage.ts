@@ -12,6 +12,56 @@ import type { LanguageModelUsage, ProviderMetadata } from '@mastra/core/stream';
 interface AnthropicMetadata {
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
+  /**
+   * TTL breakdown of cache-creation tokens. Anthropic returns this as a
+   * `cache_creation` object; the AI SDK may surface it either camelCased on
+   * `anthropic.cacheCreation` or as the raw response under `anthropic.usage`.
+   * Both shapes are handled by {@link extractAnthropicCacheWriteSplit}.
+   */
+  cacheCreation?: {
+    ephemeral5mInputTokens?: number;
+    ephemeral1hInputTokens?: number;
+  };
+  usage?: {
+    cache_creation?: {
+      ephemeral_5m_input_tokens?: number;
+      ephemeral_1h_input_tokens?: number;
+    };
+  };
+}
+
+/** A resolved TTL breakdown of cache-write tokens. */
+interface CacheWriteSplit {
+  cacheWrite5m?: number;
+  cacheWrite1h?: number;
+}
+
+/**
+ * Extract the 5-minute / 1-hour cache-write breakdown from Anthropic metadata.
+ *
+ * Anthropic splits cache-creation tokens by TTL (5m billed at ~1.25x input, 1h
+ * at ~2x input). The AI SDK may expose this either camelCased on
+ * `anthropic.cacheCreation` or as the raw API `cache_creation` object nested
+ * under `anthropic.usage`. Returns `undefined` when no breakdown is present.
+ */
+function extractAnthropicCacheWriteSplit(anthropic: AnthropicMetadata): CacheWriteSplit | undefined {
+  const camel = anthropic.cacheCreation;
+  if (isDefined(camel?.ephemeral5mInputTokens) || isDefined(camel?.ephemeral1hInputTokens)) {
+    return {
+      cacheWrite5m: camel?.ephemeral5mInputTokens,
+      cacheWrite1h: camel?.ephemeral1hInputTokens,
+    };
+  }
+
+  const raw = anthropic.usage?.cache_creation;
+  if (isDefined(raw?.ephemeral_5m_input_tokens) || isDefined(raw?.ephemeral_1h_input_tokens)) {
+    return {
+      cacheWrite5m: raw?.ephemeral_5m_input_tokens,
+      cacheWrite1h: raw?.ephemeral_1h_input_tokens,
+    };
+  }
+
+  return undefined;
 }
 
 interface GoogleUsageMetadata {
@@ -129,6 +179,28 @@ export function extractUsageMetrics(usage?: LanguageModelUsage, providerMetadata
       inputDetails.cacheWrite = anthropic.cacheCreationInputTokens;
     }
 
+    // TTL breakdown of cache-write tokens (5m billed at ~1.25x input, 1h at ~2x).
+    // Only attach the breakdown when it reconciles with the resolved cacheWrite
+    // total, so that `cacheWrite5m + cacheWrite1h === cacheWrite` always holds.
+    // The providerMetadata split reflects the last step only, so in multi-step
+    // runs where an aggregated total was used it may not reconcile; in that case
+    // we keep the correct total and omit the (unverifiable) breakdown.
+    const split = extractAnthropicCacheWriteSplit(anthropic);
+    if (split) {
+      const splitSum = (split.cacheWrite5m ?? 0) + (split.cacheWrite1h ?? 0);
+      if (!isDefined(inputDetails.cacheWrite)) {
+        inputDetails.cacheWrite = splitSum;
+      }
+      if (inputDetails.cacheWrite === splitSum) {
+        if (isDefined(split.cacheWrite5m)) {
+          inputDetails.cacheWrite5m = split.cacheWrite5m;
+        }
+        if (isDefined(split.cacheWrite1h)) {
+          inputDetails.cacheWrite1h = split.cacheWrite1h;
+        }
+      }
+    }
+
     // Skip adjustment when inputTokens already includes cache tokens (V3 raw or any positive Mastra-aggregated cache field).
     const inputAlreadyIncludesCache =
       hasV3CachedTotals ||
@@ -201,6 +273,8 @@ function mergeInputDetails(
     text: addOptional(a.text, b.text),
     cacheRead: addOptional(a.cacheRead, b.cacheRead),
     cacheWrite: addOptional(a.cacheWrite, b.cacheWrite),
+    cacheWrite5m: addOptional(a.cacheWrite5m, b.cacheWrite5m),
+    cacheWrite1h: addOptional(a.cacheWrite1h, b.cacheWrite1h),
     audio: addOptional(a.audio, b.audio),
     image: addOptional(a.image, b.image),
   };
